@@ -1,0 +1,746 @@
+import { useState, useEffect, useRef } from "react";
+import * as THREE from "three";
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Legend, ResponsiveContainer } from "recharts";
+
+/* ═══════════════════════════════════════════════════════════════════
+   BIOLOGICAL CONSTANTS  (real microbiology literature values)
+   ═══════════════════════════════════════════════════════════════════ */
+const BIO = {
+  // Monod growth kinetics  (E. coli baseline)
+  MU_MAX:    0.85,   // max specific growth rate  h⁻¹
+  K_S:       0.20,   // half-saturation constant  g/L
+  K_D:       0.015,  // natural decay rate         h⁻¹
+
+  // Pharmacodynamics – Hill equation kill rates
+  MIC_WT:    1.0,    // minimum inhibitory concentration, wild-type   μg/mL
+  MIC_MUT:   7.0,    // MIC, mutant strain                            μg/mL
+  KMAX_WT:   2.2,    // max bactericidal rate, wild-type              h⁻¹
+  KMAX_MUT:  0.45,   // max bactericidal rate, mutant                 h⁻¹
+  GAMMA:     2.0,    // Hill cooperativity coefficient
+
+  // Diffusion coefficients (dimensionless, per tick)
+  DIFF_NUT:  0.014,
+  DIFF_AB:   0.024,
+  AB_DECAY:  0.9983, // antibiotic degradation factor per tick
+
+  MAX_POP:   150,
+  GRID:      30,     // spatial grid resolution  (30×30)
+  DISH_R:    7.0,    // dish radius in world units
+};
+
+/* ═══════════════════════════════════════════════════════════════════
+   GEOMETRY  –  Capsule via LatheGeometry revolution
+   ═══════════════════════════════════════════════════════════════════ */
+function mkCapsule(R = 0.27, H = 0.72) {
+  const pts = [], N = 10;
+  // top hemisphere:  (0, H/2+R) → (R, H/2)
+  for (let i = 0; i <= N; i++) {
+    const a = (Math.PI / 2) * (1 - i / N);
+    pts.push(new THREE.Vector2(Math.cos(a) * R, H / 2 + Math.sin(a) * R));
+  }
+  // bottom hemisphere:  (R, −H/2) → (0, −H/2−R)
+  for (let i = 1; i <= N; i++) {
+    const a = -(Math.PI / 2) * (i / N);
+    pts.push(new THREE.Vector2(Math.cos(a) * R, -H / 2 + Math.sin(a) * R));
+  }
+  const g = new THREE.LatheGeometry(pts, 18);
+  g.computeVertexNormals();
+  return g;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   BACTERIUM AGENT
+   ═══════════════════════════════════════════════════════════════════ */
+class Bact {
+  constructor(strain, x, z) {
+    this.strain = strain;                          // 'wt' | 'mut'
+    this.x = x; this.z = z;
+    this.y      = 0.15 + Math.random() * 0.06;
+    this.angle  = Math.random() * Math.PI * 2;
+    this.tilt   = (Math.random() - 0.5) * 0.18;
+    this.speed  = 0.022 + Math.random() * 0.018;
+    this.turn   = (Math.random() - 0.5) * 0.06;
+    this.wobble = Math.random() * Math.PI * 2;
+    this.wSpd   = 1.8 + Math.random() * 2.2;
+    this.mass   = 0.4 + Math.random() * 0.45;     // grows to 1.0 → divides
+    this.age    = 0;
+    this.state  = 'alive';  // alive | dividing | dying | dead
+    this.divT   = 0;
+    this.dieT   = 0;
+    this.dieOp  = 1.0;      // opacity during dissolution
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+   MAIN COMPONENT
+   ═══════════════════════════════════════════════════════════════════ */
+export default function BiotechLab() {
+  const mountRef = useRef(null);
+  const animRef  = useRef(null);
+
+  // Live refs for sliders – no re-render on change
+  const nutRRef = useRef(0.6);
+  const mutRRef = useRef(0.002);
+  const abDRef  = useRef(8.0);
+  const runRef  = useRef(true);
+
+  // React UI state
+  const [nutR,  setNutR]  = useState(0.6);
+  const [mutR,  setMutR]  = useState(0.002);
+  const [abD,   setAbD]   = useState(8.0);
+  const [run,   setRun]   = useState(true);
+  const [pop,   setPop]   = useState([]);
+  const [stats, setStats] = useState({ wt:8, mut:5, ab:'0.000', t:0 });
+
+  useEffect(() => { nutRRef.current = nutR; }, [nutR]);
+  useEffect(() => { mutRRef.current = mutR; }, [mutR]);
+  useEffect(() => { abDRef.current  = abD;  }, [abD]);
+  useEffect(() => { runRef.current  = run;  }, [run]);
+
+  /* ─────────────────────────────────────────────────────────────
+     THREE.JS INITIALIZATION + ANIMATION LOOP
+     ───────────────────────────────────────────────────────────── */
+  useEffect(() => {
+    const mount = mountRef.current;
+    if (!mount) return;
+    let W = mount.clientWidth || 800;
+    let H = mount.clientHeight || 500;
+
+    /* ── Renderer ───────────────────────────────────────────── */
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.setSize(W, H);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type    = THREE.PCFSoftShadowMap;
+    renderer.toneMapping         = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.3;
+    renderer.outputEncoding      = THREE.sRGBEncoding;
+    mount.appendChild(renderer.domElement);
+
+    /* ── Scene / Camera ─────────────────────────────────────── */
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x050c1a);
+    const cam = new THREE.PerspectiveCamera(46, W / H, 0.1, 200);
+    cam.position.set(0, 17.5, 10.5);
+    cam.lookAt(0, 0.3, 0);
+
+    /* ── Lights ─────────────────────────────────────────────── */
+    scene.add(new THREE.AmbientLight(0x0c1e33, 1.4));
+    scene.add(new THREE.HemisphereLight(0x0033aa, 0x000510, 0.35));
+
+    const sun = new THREE.DirectionalLight(0xfff4e0, 2.0);
+    sun.position.set(7, 20, 8);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    Object.assign(sun.shadow.camera, { left:-12, right:12, top:12, bottom:-12, near:1, far:60 });
+    scene.add(sun);
+
+    const blueRim = new THREE.PointLight(0x0077ff, 2.2, 32);
+    blueRim.position.set(-10, 5, -6);
+    scene.add(blueRim);
+
+    const orngRim = new THREE.PointLight(0xff4400, 1.5, 28);
+    orngRim.position.set(10, 4, 8);
+    scene.add(orngRim);
+
+    const under = new THREE.PointLight(0x002255, 4.0, 20);
+    under.position.set(0, -7, 0);
+    scene.add(under);
+
+    /* ── Petri Dish ─────────────────────────────────────────── */
+    const dishM = new THREE.Mesh(
+      new THREE.CylinderGeometry(7.65, 7.95, 0.65, 72),
+      new THREE.MeshPhysicalMaterial({
+        color: 0x99cce8, roughness: 0.03, metalness: 0.0,
+        transparent: true, opacity: 0.55,
+        clearcoat: 1.0, clearcoatRoughness: 0.02,
+        side: THREE.DoubleSide,
+      })
+    );
+    dishM.position.y = -0.35;
+    dishM.receiveShadow = true;
+    scene.add(dishM);
+
+    const agarM = new THREE.Mesh(
+      new THREE.CylinderGeometry(7.5, 7.5, 0.05, 64),
+      new THREE.MeshStandardMaterial({
+        color: 0x091f30, roughness: 0.9,
+        emissive: 0x001525, emissiveIntensity: 1.0,
+      })
+    );
+    agarM.position.y = -0.03;
+    agarM.receiveShadow = true;
+    scene.add(agarM);
+
+    scene.add(new THREE.Mesh(
+      new THREE.TorusGeometry(7.65, 0.11, 16, 80),
+      new THREE.MeshPhysicalMaterial({
+        color: 0xbbddf5, roughness: 0.06,
+        clearcoat: 1.0, transparent: true, opacity: 0.72,
+      })
+    ));
+
+    // Radial grid lines on agar surface
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x003344, transparent: true, opacity: 0.35 });
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      scene.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0.015, 0),
+          new THREE.Vector3(Math.cos(a) * 7.2, 0.015, Math.sin(a) * 7.2),
+        ]), lineMat));
+    }
+    for (const r of [2, 4, 6]) {
+      const pts = Array.from({ length: 65 }, (_, i) => {
+        const a = (i / 64) * Math.PI * 2;
+        return new THREE.Vector3(Math.cos(a) * r, 0.015, Math.sin(a) * r);
+      });
+      scene.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(pts),
+        new THREE.LineBasicMaterial({ color: 0x003344, transparent: true, opacity: 0.25 })
+      ));
+    }
+
+    /* ── Bacteria Instanced Meshes ──────────────────────────── */
+    const MAX  = BIO.MAX_POP;
+    const bGeo = mkCapsule();
+
+    const wtMat = new THREE.MeshPhysicalMaterial({
+      color: 0x00cc55, emissive: 0x004422, emissiveIntensity: 0.55,
+      roughness: 0.22, metalness: 0.0,
+      clearcoat: 1.0, clearcoatRoughness: 0.08,
+      transparent: true, opacity: 0.92,
+    });
+    const mtMat = new THREE.MeshPhysicalMaterial({
+      color: 0xff4411, emissive: 0x441100, emissiveIntensity: 0.5,
+      roughness: 0.18, metalness: 0.0,
+      clearcoat: 1.0, clearcoatRoughness: 0.06,
+      transparent: true, opacity: 0.93,
+    });
+    // Additive glow shells (rendered slightly larger via BackSide)
+    const wtGM = new THREE.MeshBasicMaterial({
+      color: 0x00ff66, transparent: true, opacity: 0.07,
+      blending: THREE.AdditiveBlending, side: THREE.BackSide, depthWrite: false,
+    });
+    const mtGM = new THREE.MeshBasicMaterial({
+      color: 0xff5500, transparent: true, opacity: 0.09,
+      blending: THREE.AdditiveBlending, side: THREE.BackSide, depthWrite: false,
+    });
+
+    const wtM = new THREE.InstancedMesh(bGeo, wtMat, MAX);
+    const mtM = new THREE.InstancedMesh(bGeo, mtMat, MAX);
+    const wtG = new THREE.InstancedMesh(bGeo, wtGM,  MAX);
+    const mtG = new THREE.InstancedMesh(bGeo, mtGM,  MAX);
+    for (const m of [wtM, mtM]) { m.castShadow = m.receiveShadow = true; }
+    wtM.count = mtM.count = wtG.count = mtG.count = 0;
+    scene.add(wtM, mtM, wtG, mtG);
+
+    /* ── Nutrient Particles ─────────────────────────────────── */
+    const NC = 650;
+    const nutPos = new Float32Array(NC * 3);
+    for (let i = 0; i < NC; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.sqrt(Math.random()) * 6.8;
+      nutPos[i*3] = Math.cos(a)*r; nutPos[i*3+1] = 0.07 + Math.random()*0.10; nutPos[i*3+2] = Math.sin(a)*r;
+    }
+    const nutGeo = new THREE.BufferGeometry();
+    nutGeo.setAttribute('position', new THREE.BufferAttribute(nutPos, 3));
+    const nutMtl = new THREE.PointsMaterial({
+      color: 0xffdd55, size: 0.065, sizeAttenuation: true,
+      transparent: true, opacity: 0.8,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    scene.add(new THREE.Points(nutGeo, nutMtl));
+
+    /* ── Antibiotic Cloud Particles ─────────────────────────── */
+    const AC = 1200;
+    const abPts = new Float32Array(AC * 3).fill(999);
+    const abVl  = new Float32Array(AC * 3).fill(0);
+    const abAg  = new Float32Array(AC).fill(999);
+    const abGeo = new THREE.BufferGeometry();
+    abGeo.setAttribute('position', new THREE.BufferAttribute(abPts, 3));
+    const abMtl = new THREE.PointsMaterial({
+      color: 0x00aaff, size: 0.09, sizeAttenuation: true,
+      transparent: true, opacity: 0.0,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    scene.add(new THREE.Points(abGeo, abMtl));
+
+    /* ── Death / Division Sparks ────────────────────────────── */
+    const DC  = 2400;
+    const dPts = new Float32Array(DC * 3).fill(999);
+    const dVl  = new Float32Array(DC * 3).fill(0);
+    const dAg  = new Float32Array(DC).fill(999);
+    const dCl  = new Float32Array(DC * 3).fill(0);
+    const dGeo = new THREE.BufferGeometry();
+    dGeo.setAttribute('position', new THREE.BufferAttribute(dPts, 3));
+    dGeo.setAttribute('color',    new THREE.BufferAttribute(dCl,  3));
+    const dMtl = new THREE.PointsMaterial({
+      size: 0.055, sizeAttenuation: true, vertexColors: true,
+      transparent: true, opacity: 0.9,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    const sparkMsh = new THREE.Points(dGeo, dMtl);
+    scene.add(sparkMsh);
+    let dPtr = 0;
+
+    /* ── Spatial Concentration Grids ────────────────────────── */
+    const G       = BIO.GRID;
+    const nutGrd  = new Float32Array(G * G).fill(1.0);
+    const abGrd   = new Float32Array(G * G).fill(0.0);
+    const tmp     = new Float32Array(G * G);
+
+    /* ── Initial Bacteria Population ────────────────────────── */
+    const bacts = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      bacts.push(new Bact('wt',  Math.cos(a) * 2.5, Math.sin(a) * 2.5));
+    }
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + 0.4;
+      bacts.push(new Bact('mut', Math.cos(a) * 4.2, Math.sin(a) * 4.2));
+    }
+
+    /* ── Helper: spawn particle burst (death / division) ────── */
+    const burst = (x, y, z, n, r, g, b) => {
+      for (let i = 0; i < n; i++) {
+        const idx = dPtr % DC;
+        dPts[idx*3]   = x + (Math.random()-0.5)*0.35;
+        dPts[idx*3+1] = y + Math.random()*0.25;
+        dPts[idx*3+2] = z + (Math.random()-0.5)*0.35;
+        dVl[idx*3]    = (Math.random()-0.5)*0.045;
+        dVl[idx*3+1]  = Math.random()*0.055;
+        dVl[idx*3+2]  = (Math.random()-0.5)*0.045;
+        dAg[idx] = 0;
+        dCl[idx*3] = r; dCl[idx*3+1] = g; dCl[idx*3+2] = b;
+        dPtr++;
+      }
+    };
+
+    /* ── Click → inject antibiotic ──────────────────────────── */
+    const ray = new THREE.Raycaster();
+    const pln = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+    const onInject = (cx, cy) => {
+      const rect = mount.getBoundingClientRect();
+      const mv = new THREE.Vector2(
+        ((cx - rect.left) / rect.width)  * 2 - 1,
+        -((cy - rect.top)  / rect.height) * 2 + 1
+      );
+      ray.setFromCamera(mv, cam);
+      const hit = new THREE.Vector3();
+      if (!ray.ray.intersectPlane(pln, hit)) return;
+      if (Math.hypot(hit.x, hit.z) > BIO.DISH_R - 0.5) return;
+
+      const dose = abDRef.current, rad = 5;
+      const gx0 = Math.round(((hit.x / BIO.DISH_R) * 0.5 + 0.5) * (G - 1));
+      const gz0 = Math.round(((hit.z / BIO.DISH_R) * 0.5 + 0.5) * (G - 1));
+      for (let dz = -rad; dz <= rad; dz++) for (let dx = -rad; dx <= rad; dx++) {
+        const nx = gx0+dx, nz = gz0+dz;
+        if (nx<0||nx>=G||nz<0||nz>=G||dx*dx+dz*dz>rad*rad) continue;
+        abGrd[nz*G+nx] += dose * Math.exp(-(dx*dx+dz*dz)/(rad*1.2));
+      }
+      for (let i = 0; i < 280; i++) {
+        const ang = Math.random() * Math.PI * 2, r = Math.random() * 2.5;
+        const idx = (dPtr*3 + i*11) % AC;
+        abPts[idx*3]   = hit.x + Math.cos(ang)*r;
+        abPts[idx*3+1] = 0.08 + Math.random()*1.8;
+        abPts[idx*3+2] = hit.z + Math.sin(ang)*r;
+        abVl[idx*3]    = (Math.random()-0.5)*0.022;
+        abVl[idx*3+1]  = Math.random()*0.028;
+        abVl[idx*3+2]  = (Math.random()-0.5)*0.022;
+        abAg[idx] = 0;
+      }
+      abMtl.opacity = 0.72;
+    };
+
+    const onClick = (e) => onInject(e.clientX, e.clientY);
+    const onTouch = (e) => { if (e.touches[0]) onInject(e.touches[0].clientX, e.touches[0].clientY); };
+    mount.addEventListener('click',      onClick);
+    mount.addEventListener('touchstart', onTouch, { passive: true });
+
+    /* ── Animation Tick ─────────────────────────────────────── */
+    const dummy = new THREE.Object3D();
+    let simT = 0, lastPT = 0;
+
+    const tick = () => {
+      animRef.current = requestAnimationFrame(tick);
+      if (!runRef.current) { renderer.render(scene, cam); return; }
+
+      const dt = 0.0167;
+      simT += dt;
+
+      /* Nutrient diffusion + replenishment */
+      for (let z = 1; z < G-1; z++) for (let x = 1; x < G-1; x++) {
+        const i = z*G+x;
+        const lap = nutGrd[i-1]+nutGrd[i+1]+nutGrd[(z-1)*G+x]+nutGrd[(z+1)*G+x] - 4*nutGrd[i];
+        tmp[i] = Math.max(0, Math.min(2.5, nutGrd[i] + BIO.DIFF_NUT*lap + nutRRef.current*0.00075));
+      }
+      nutGrd.set(tmp);
+
+      /* Antibiotic diffusion + decay */
+      for (let z = 1; z < G-1; z++) for (let x = 1; x < G-1; x++) {
+        const i = z*G+x;
+        const lap = abGrd[i-1]+abGrd[i+1]+abGrd[(z-1)*G+x]+abGrd[(z+1)*G+x] - 4*abGrd[i];
+        tmp[i] = Math.max(0, (abGrd[i] + BIO.DIFF_AB*lap) * BIO.AB_DECAY);
+      }
+      abGrd.set(tmp);
+
+      /* ── Bacteria simulation ──────────────────────────────── */
+      const mr = mutRRef.current;
+      const toAdd = [], aliveW = [], aliveM = [];
+
+      for (let i = bacts.length - 1; i >= 0; i--) {
+        const b = bacts[i];
+        b.wobble += dt * b.wSpd;
+        b.age    += dt;
+
+        if (b.state === 'dead') {
+          b.dieT += dt;
+          if (b.dieT > 1.5) bacts.splice(i, 1);
+          continue;
+        }
+        if (b.state === 'dying') {
+          b.dieT  += dt;
+          b.dieOp  = Math.max(0, 1 - b.dieT / 0.7);
+          if (b.dieT > 0.7) { b.state = 'dead'; b.dieT = 0; }
+          (b.strain === 'wt' ? aliveW : aliveM).push(b);
+          continue;
+        }
+
+        // Grid lookup
+        const gx = Math.max(0, Math.min(G-1, Math.round(((b.x/BIO.DISH_R)*0.5+0.5)*(G-1))));
+        const gz = Math.max(0, Math.min(G-1, Math.round(((b.z/BIO.DISH_R)*0.5+0.5)*(G-1))));
+        const gi = gz*G + gx;
+        const S  = Math.max(0, nutGrd[gi]);
+        const C  = Math.max(0, abGrd[gi]);
+
+        // Monod growth rate
+        const mu   = BIO.MU_MAX * S / (BIO.K_S + S + 1e-9);
+
+        // Hill pharmacodynamic kill rate
+        const MIC  = b.strain==='wt' ? BIO.MIC_WT  : BIO.MIC_MUT;
+        const KMAX = b.strain==='wt' ? BIO.KMAX_WT : BIO.KMAX_MUT;
+        const CH   = Math.pow(C, BIO.GAMMA);
+        const MICH = Math.pow(MIC, BIO.GAMMA);
+        const kill = KMAX * CH / (MICH + CH + 1e-12);
+
+        b.mass += (mu - BIO.K_D - kill) * dt * 0.22;
+        nutGrd[gi] = Math.max(0, nutGrd[gi] - mu * 0.0022);
+
+        // Chemotaxis run-and-tumble
+        let gX = 0, gZ = 0;
+        if (gx>0&&gx<G-1) gX = nutGrd[gz*G+gx+1] - nutGrd[gz*G+gx-1];
+        if (gz>0&&gz<G-1) gZ = nutGrd[(gz+1)*G+gx] - nutGrd[(gz-1)*G+gx];
+        b.angle += (Math.random()-0.5)*0.14 + Math.atan2(gZ, gX)*0.04 + b.turn*dt*60;
+        const spd = b.speed * Math.max(0.15, S);
+        b.x += Math.cos(b.angle) * spd;
+        b.z += Math.sin(b.angle) * spd;
+
+        // Dish boundary bounce
+        const dist = Math.hypot(b.x, b.z);
+        if (dist > BIO.DISH_R - 0.55) {
+          const nx = b.x/dist, nz = b.z/dist;
+          b.x = nx*(BIO.DISH_R-0.6); b.z = nz*(BIO.DISH_R-0.6);
+          b.angle = Math.atan2(-nz, -nx) + (Math.random()-0.5)*1.1;
+        }
+
+        // Cell division (elongate → split)
+        if (b.state === 'dividing') {
+          b.divT += dt;
+          if (b.divT > 0.45) {
+            b.state = 'alive'; b.mass = 0.5;
+            const ns = Math.random() < mr ? (b.strain==='wt'?'mut':'wt') : b.strain;
+            const pp = b.angle + Math.PI / 2;
+            const nd = new Bact(ns, b.x+Math.cos(pp)*0.35, b.z+Math.sin(pp)*0.35);
+            nd.mass = 0.5;
+            toAdd.push(nd);
+            burst(b.x, b.y, b.z, 8, ns==='wt'?0.1:1.0, ns==='wt'?1.0:0.35, ns==='wt'?0.5:0.1);
+          }
+        } else if (b.mass >= 1.0 && bacts.length + toAdd.length < BIO.MAX_POP) {
+          b.state = 'dividing'; b.divT = 0;
+        }
+
+        // Antibiotic death
+        if (b.mass < -0.4 || (kill > 0.9 && Math.random() < kill*dt*0.45)) {
+          b.state = 'dying'; b.dieT = 0;
+          burst(b.x, b.y, b.z, 20,
+            b.strain==='wt'?0.1:1.0,
+            b.strain==='wt'?1.0:0.3,
+            b.strain==='wt'?0.4:0.1);
+        }
+
+        (b.strain === 'wt' ? aliveW : aliveM).push(b);
+      }
+      for (const b of toAdd) bacts.push(b);
+
+      /* ── Death sparks update ──────────────────────────────── */
+      for (let i = 0; i < DC; i++) if (dAg[i] < 999) {
+        dAg[i] += dt;
+        dPts[i*3] += dVl[i*3]; dPts[i*3+1] += dVl[i*3+1]; dVl[i*3+1] -= 0.0007; dPts[i*3+2] += dVl[i*3+2];
+        if (dAg[i] > 1.6 || dPts[i*3+1] < 0.02) { dPts[i*3]=dPts[i*3+1]=dPts[i*3+2]=999; dAg[i]=999; }
+      }
+      sparkMsh.geometry.attributes.position.needsUpdate = true;
+      sparkMsh.geometry.attributes.color.needsUpdate    = true;
+
+      /* ── Antibiotic particles update ────────────────────────  */
+      let totAb = 0;
+      for (let i = 0; i < G*G; i++) totAb += abGrd[i];
+      const abLv = totAb / (G*G);
+      for (let i = 0; i < AC; i++) if (abAg[i] < 999) {
+        abAg[i] += dt;
+        abPts[i*3] += abVl[i*3]; abPts[i*3+1] += abVl[i*3+1]; abVl[i*3+1] -= 0.0004; abPts[i*3+2] += abVl[i*3+2];
+        if (abAg[i] > 2.5 || abPts[i*3+1] < 0.02) { abPts[i*3]=abPts[i*3+1]=abPts[i*3+2]=999; abAg[i]=999; }
+      }
+      abGeo.attributes.position.needsUpdate = true;
+      abMtl.opacity += (Math.min(0.75, abLv*5) - abMtl.opacity) * 0.04;
+
+      /* ── Nutrient particles update ──────────────────────────  */
+      for (let i = 0; i < NC; i++) {
+        const nx = Math.max(0,Math.min(G-1,Math.round(((nutPos[i*3]/BIO.DISH_R)*0.5+0.5)*(G-1))));
+        const nz = Math.max(0,Math.min(G-1,Math.round(((nutPos[i*3+2]/BIO.DISH_R)*0.5+0.5)*(G-1))));
+        if (nutGrd[nz*G+nx] < 0.08 && Math.random() < 0.01) {
+          const a = Math.random()*Math.PI*2, r = Math.sqrt(Math.random())*6.6;
+          nutPos[i*3] = Math.cos(a)*r; nutPos[i*3+2] = Math.sin(a)*r;
+        }
+      }
+      nutGeo.attributes.position.needsUpdate = true;
+      nutMtl.opacity = 0.42 + 0.35 * Math.sin(simT * 1.4);
+
+      /* ── Update bacteria instance matrices ──────────────────  */
+      wtM.count = wtG.count = aliveW.length;
+      mtM.count = mtG.count = aliveM.length;
+
+      const applyBatch = (mesh, glow, list) => {
+        list.forEach((b, idx) => {
+          const dp   = b.state==='dividing' ? b.divT/0.45 : 0;
+          const fade = b.state==='dying'    ? b.dieOp     : 1.0;
+          dummy.position.set(b.x, b.y, b.z);
+          dummy.rotation.set(
+            b.tilt + Math.sin(b.wobble)*0.045,
+            b.angle,
+            Math.cos(b.wobble*0.8)*0.03
+          );
+          const ms = 1 + b.mass*0.1;
+          dummy.scale.set(
+            ms*(1 - dp*0.12)*fade,
+            ms*(1 + dp*0.55)*fade,
+            ms*(1 - dp*0.12)*fade
+          );
+          dummy.updateMatrix();
+          mesh.setMatrixAt(idx, dummy.matrix);
+          dummy.scale.multiplyScalar(1.38);
+          dummy.updateMatrix();
+          glow.setMatrixAt(idx, dummy.matrix);
+        });
+        mesh.instanceMatrix.needsUpdate = true;
+        glow.instanceMatrix.needsUpdate = true;
+      };
+      applyBatch(wtM, wtG, aliveW);
+      applyBatch(mtM, mtG, aliveM);
+
+      /* ── Animated lights + slow cinematic camera drift ──────  */
+      blueRim.position.x = Math.cos(simT*0.22)*10;
+      blueRim.position.z = Math.sin(simT*0.22)*8;
+      orngRim.intensity  = 1.0 + 0.6*Math.sin(simT*0.5);
+      cam.position.x     = Math.sin(simT*0.04)*1.2;
+      cam.position.y     = 17.5 + Math.sin(simT*0.06)*0.6;
+      cam.lookAt(0, 0.3, 0);
+
+      /* ── Population chart update (every 0.5 s) ──────────────  */
+      if (simT - lastPT > 0.5) {
+        lastPT = simT;
+        const wt = aliveW.length, mt = aliveM.length;
+        setPop(p => [...p.slice(-79), { t: Math.round(simT), wt, mt }]);
+        setStats({ wt, mut: mt, ab: abLv.toFixed(3), t: Math.round(simT) });
+      }
+
+      renderer.render(scene, cam);
+    };
+    tick();
+
+    /* Resize handler */
+    const onResize = () => {
+      W = mount.clientWidth; H = mount.clientHeight;
+      if (W > 0 && H > 0) { cam.aspect = W/H; cam.updateProjectionMatrix(); renderer.setSize(W, H); }
+    };
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      cancelAnimationFrame(animRef.current);
+      window.removeEventListener('resize', onResize);
+      mount.removeEventListener('click',      onClick);
+      mount.removeEventListener('touchstart', onTouch);
+      if (renderer.domElement.parentNode === mount) mount.removeChild(renderer.domElement);
+      renderer.dispose();
+    };
+  }, []);
+
+  /* ═══════════════════════════════════════════════════════════
+     RENDER  –  Futuristic Lab UI overlaid on Three.js viewport
+     ═══════════════════════════════════════════════════════════ */
+  return (
+    <div style={{
+      width:'100%', height:'100vh', background:'#050c1a',
+      display:'flex', flexDirection:'column',
+      fontFamily:'"Courier New", monospace',
+      color:'#00ccdd', overflow:'hidden', userSelect:'none',
+    }}>
+      {/* ── Header bar ──────────────────────────────────────── */}
+      <div style={{
+        background:'rgba(0,12,30,0.97)',
+        borderBottom:'1px solid rgba(0,160,240,0.22)',
+        padding:'6px 16px', display:'flex', alignItems:'center',
+        gap:14, flexShrink:0,
+      }}>
+        <span style={{ fontSize:12, fontWeight:'bold', color:'#00ccff', letterSpacing:4 }}>
+          ◈ DIGITAL BIOTECH LAB
+        </span>
+        <span style={{ fontSize:9, color:'rgba(0,140,180,0.4)', letterSpacing:3 }}>SANDBOX v1.0</span>
+        <div style={{ flex:1 }}/>
+        {[
+          { l:'WT',   v:stats.wt,  c:'#00ff88' },
+          { l:'MUT',  v:stats.mut, c:'#ff5533' },
+          { l:'[AB]', v:stats.ab,  c:'#33aaff' },
+          { l:'t',    v:`${stats.t}s`, c:'#88ccff' },
+        ].map(({ l, v, c }) => (
+          <div key={l} style={{ display:'flex', gap:5, alignItems:'center', fontSize:10 }}>
+            <span style={{ color:'rgba(0,100,130,0.6)', letterSpacing:1 }}>{l}:</span>
+            <span style={{ color:c, fontWeight:'bold' }}>{v}</span>
+          </div>
+        ))}
+        <button
+          onClick={() => setRun(r => !r)}
+          style={{
+            background: run ? 'rgba(0,200,80,0.12)' : 'rgba(255,110,0,0.15)',
+            border: `1px solid ${run ? '#00cc55' : '#ff8800'}`,
+            color: run ? '#00cc55' : '#ff8800',
+            padding:'3px 14px', cursor:'pointer', fontSize:9,
+            letterSpacing:2, fontFamily:'inherit',
+          }}
+        >
+          {run ? '⏸ PAUSE' : '▶ RUN'}
+        </button>
+      </div>
+
+      {/* ── 3D Viewport ─────────────────────────────────────── */}
+      <div style={{ flex:1, position:'relative', overflow:'hidden' }}>
+        <div ref={mountRef} style={{ width:'100%', height:'100%', cursor:'crosshair' }} />
+
+        {/* Population chart overlay – top right */}
+        <div style={{
+          position:'absolute', top:10, right:10,
+          width:260, height:152,
+          background:'rgba(2,7,18,0.91)',
+          border:'1px solid rgba(0,160,240,0.28)',
+          borderRadius:3, padding:'7px 4px 2px',
+          boxShadow:'0 0 18px rgba(0,120,255,0.1)',
+        }}>
+          <div style={{ textAlign:'center', fontSize:8, letterSpacing:3, color:'#006688', marginBottom:2 }}>
+            POPULATION DYNAMICS
+          </div>
+          <ResponsiveContainer width="100%" height={115}>
+            <LineChart data={pop} margin={{ top:2, right:10, bottom:0, left:-18 }}>
+              <CartesianGrid strokeDasharray="1 4" stroke="rgba(0,50,80,0.35)" />
+              <XAxis dataKey="t" tick={{ fontSize:7, fill:'#004455' }} interval="preserveStartEnd" />
+              <YAxis tick={{ fontSize:7, fill:'#004455' }} />
+              <Line type="monotone" dataKey="wt" stroke="#00ff88" strokeWidth={1.5} dot={false} />
+              <Line type="monotone" dataKey="mt" stroke="#ff5533" strokeWidth={1.5} dot={false} />
+              <Legend
+                wrapperStyle={{ fontSize:8, color:'#005566', paddingTop:0 }}
+                formatter={v => v==='wt' ? 'Susceptible' : 'Resistant'}
+              />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+
+        {/* Legend – top left */}
+        <div style={{
+          position:'absolute', top:10, left:10,
+          background:'rgba(2,7,18,0.88)',
+          border:'1px solid rgba(0,160,240,0.22)',
+          borderRadius:3, padding:'9px 12px',
+          display:'flex', flexDirection:'column', gap:6, fontSize:9,
+        }}>
+          {[
+            ['#00ff88', 'Wild-Type (Susceptible)'],
+            ['#ff5533', 'Mutant (Resistant)'],
+            ['#ffdd55', 'Nutrients'],
+            ['#00aaff', 'Antibiotic Cloud'],
+          ].map(([c, l]) => (
+            <div key={l} style={{ display:'flex', alignItems:'center', gap:7 }}>
+              <div style={{ width:8, height:8, borderRadius:'50%', background:c, flexShrink:0,
+                boxShadow:`0 0 6px ${c}` }} />
+              <span style={{ color:'rgba(0,160,200,0.75)', letterSpacing:1 }}>{l}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* MIC badge */}
+        <div style={{
+          position:'absolute', bottom:40, left:10,
+          background:'rgba(2,7,18,0.8)',
+          border:'1px solid rgba(0,160,240,0.18)',
+          borderRadius:3, padding:'5px 10px', fontSize:8,
+          color:'rgba(0,120,160,0.7)', lineHeight:1.8,
+        }}>
+          <div>MIC<sub>WT</sub> = {BIO.MIC_WT} μg/mL &nbsp;|&nbsp; MIC<sub>MUT</sub> = {BIO.MIC_MUT} μg/mL</div>
+          <div>K<sub>max,WT</sub> = {BIO.KMAX_WT} h⁻¹ &nbsp;|&nbsp; K<sub>max,MUT</sub> = {BIO.KMAX_MUT} h⁻¹</div>
+        </div>
+
+        <div style={{
+          position:'absolute', bottom:10, left:'50%', transform:'translateX(-50%)',
+          fontSize:9, color:'rgba(0,130,180,0.42)', letterSpacing:3, pointerEvents:'none',
+        }}>
+          ↟ CLICK / TAP INSIDE DISH TO INJECT ANTIBIOTIC ↟
+        </div>
+      </div>
+
+      {/* ── Control Panel ───────────────────────────────────── */}
+      <div style={{
+        background:'rgba(0,6,18,0.98)',
+        borderTop:'1px solid rgba(0,160,240,0.22)',
+        padding:'8px 18px', display:'flex', gap:22,
+        alignItems:'center', flexWrap:'wrap', flexShrink:0,
+      }}>
+        <Slider
+          label="NUTRIENT RATE" value={nutR} min={0} max={2} step={0.05} color="#ffdd44"
+          onChange={setNutR} display={nutR.toFixed(2)} />
+        <Slider
+          label="MUTATION RATE" value={mutR} min={0} max={0.02} step={0.0005} color="#ff9944"
+          onChange={setMutR} display={`${(mutR*100).toFixed(2)}%`} />
+        <Slider
+          label="ANTIBIOTIC DOSE" value={abD} min={0.5} max={20} step={0.5} color="#44aaff"
+          onChange={setAbD} display={`${abD.toFixed(1)} μg/mL`} />
+        <div style={{
+          marginLeft:'auto', fontSize:9,
+          color:'rgba(0,90,120,0.7)', lineHeight:1.9, textAlign:'right',
+        }}>
+          <div>μ = μ<sub>max</sub>·S/(K<sub>s</sub>+S)</div>
+          <div>K = K<sub>max</sub>·C<sup>γ</sup>/(MIC<sup>γ</sup>+C<sup>γ</sup>)</div>
+          <div>∂C/∂t = D∇²C</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Reusable lab slider ─────────────────────────────────────── */
+function Slider({ label, value, min, max, step, color, onChange, display }) {
+  return (
+    <div style={{ display:'flex', flexDirection:'column', gap:3, minWidth:148 }}>
+      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+        <span style={{ fontSize:8, color:'rgba(0,130,160,0.65)', letterSpacing:2 }}>{label}</span>
+        <span style={{ fontSize:9, color, fontWeight:'bold' }}>{display}</span>
+      </div>
+      <input
+        type="range" min={min} max={max} step={step} value={value}
+        onChange={e => onChange(parseFloat(e.target.value))}
+        style={{ width:'100%', accentColor:color, height:3, cursor:'pointer' }}
+      />
+    </div>
+  );
+}
